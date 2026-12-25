@@ -24,32 +24,40 @@ enum RestpadBrandIcon {
 /// `file://` URL drag of `Restpad.app` directly into System Settings' Accessibility list.
 struct AppBundleDragView: View {
     @Environment(\.restpadStaticSnapshot) private var staticSnapshot
+    @Environment(\.restpadLanguage) private var lang
     var onDragStateChange: ((Bool) -> Void)? = nil
 
     var body: some View {
         if staticSnapshot {
             Color.clear
         } else {
-            AppBundleDragRepresentable(onDragStateChange: onDragStateChange)
+            AppBundleDragRepresentable(
+                subtitle: lang.pick("拖入列表松手", "Drop in list"),
+                onDragStateChange: onDragStateChange
+            )
         }
     }
 }
 
 private struct AppBundleDragRepresentable: NSViewRepresentable {
+    var subtitle: String
     var onDragStateChange: ((Bool) -> Void)? = nil
 
     func makeNSView(context: Context) -> AppBundleDragNSView {
         let view = AppBundleDragNSView()
+        view.subtitle = subtitle
         view.onDragStateChange = onDragStateChange
         return view
     }
 
     func updateNSView(_ nsView: AppBundleDragNSView, context: Context) {
+        nsView.subtitle = subtitle
         nsView.onDragStateChange = onDragStateChange
     }
 }
 
 final class AppBundleDragNSView: NSView, NSDraggingSource {
+    var subtitle: String = "拖入列表松手"
     var onDragStateChange: ((Bool) -> Void)?
     private var mouseDownEvent: NSEvent?
     private var didStartDrag = false
@@ -82,7 +90,7 @@ final class AppBundleDragNSView: NSView, NSDraggingSource {
 
         let appURL = DesktopEventSynthesizer.resolvedAppBundleURL()
         let item = NSDraggingItem(pasteboardWriter: appURL as NSURL)
-        let preview = Self.renderDragPreviewImage()
+        let preview = Self.renderDragPreviewImage(subtitle: subtitle)
         let localPt = convert(down.locationInWindow, from: nil)
         let frame = NSRect(
             x: localPt.x - preview.size.width * 0.5,
@@ -112,7 +120,7 @@ final class AppBundleDragNSView: NSView, NSDraggingSource {
         onDragStateChange?(false)
     }
 
-    private static func renderDragPreviewImage() -> NSImage {
+    private static func renderDragPreviewImage(subtitle: String) -> NSImage {
         let size = NSSize(width: 164, height: 60)
         let img = NSImage(size: size)
         img.lockFocus()
@@ -141,7 +149,7 @@ final class AppBundleDragNSView: NSView, NSDraggingSource {
             .foregroundColor: NSColor(calibratedRed: 0.0, green: 0.40, blue: 1.0, alpha: 0.9),
         ]
         ("Restpad" as NSString).draw(at: NSPoint(x: 60, y: 31), withAttributes: titleAttrs)
-        ("拖入列表松手" as NSString).draw(at: NSPoint(x: 60, y: 15), withAttributes: subAttrs)
+        (subtitle as NSString).draw(at: NSPoint(x: 60, y: 15), withAttributes: subAttrs)
 
         img.unlockFocus()
         return img

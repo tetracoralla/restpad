@@ -10,31 +10,42 @@ public final class DualSenseCoordinator: ObservableObject {
             if oldValue.interceptEnabled && !config.interceptEnabled {
                 releaseInputs()
             } else if oldValue.touchpadSplitClickEnabled != config.touchpadSplitClickEnabled {
+                if !pressedInputs.isDisjoint(with: [.touchpadPress, .touchpadLeft, .touchpadRight]) {
+                    suppressTouchpadUntilRelease = true
+                }
                 for tp in [GamepadInputID.touchpadPress, .touchpadLeft, .touchpadRight] {
                     latchedBindings[tp] = nil
                     heldClicks[tp] = nil
                     heldModifiers[tp] = nil
                     heldZooms[tp] = nil
-                    heldShortcuts[tp] = nil
+                    cancelHeldShortcut(for: tp)
                     pressedInputs.remove(tp)
                 }
                 latchedTouchpadPressInput = nil
                 syncMouseButtons()
                 syncHeldModifiers()
-                syncZoom(speedMult: config.interceptEnabled ? speedState(for: hidEngine.state).mult : 1.0)
+                syncZoom(speedMult: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).mult : 1.0)
             } else if oldValue.bindings != config.bindings || oldValue.chordBindings != config.chordBindings || oldValue.fastChordBindings != config.fastChordBindings {
                 let stillValid: (GamepadInputID) -> Bool = { key in
                     guard let latched = self.latchedBindings[key] else { return false }
                     return self.config.binding(for: key, layer: latched.layer) == latched.binding
                 }
+                for key in Array(heldShortcuts.keys) where !stillValid(key) {
+                    cancelHeldShortcut(for: key)
+                }
                 latchedBindings = latchedBindings.filter { stillValid($0.key) }
                 heldClicks = heldClicks.filter { stillValid($0.key) }
                 heldModifiers = heldModifiers.filter { stillValid($0.key) }
                 heldZooms = heldZooms.filter { stillValid($0.key) }
-                heldShortcuts = heldShortcuts.filter { stillValid($0.key) }
                 syncMouseButtons()
                 syncHeldModifiers()
-                syncZoom(speedMult: config.interceptEnabled ? speedState(for: hidEngine.state).mult : 1.0)
+                syncZoom(speedMult: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).mult : 1.0)
+            }
+            if oldValue.interceptEnabled != config.interceptEnabled
+                || oldValue.autoYieldInGamesEnabled != config.autoYieldInGamesEnabled
+                || oldValue.pausedAppBundleIDs != config.pausedAppBundleIDs
+                || oldValue.allowedGameBundleIDs != config.allowedGameBundleIDs {
+                recomputeAutoYield()
             }
             if config.interceptEnabled && (
                 oldValue.chordScrollStickMode != config.chordScrollStickMode ||
@@ -48,16 +59,25 @@ public final class DualSenseCoordinator: ObservableObject {
                     scrollAccumulator.reset()
                 }
             }
-            guard !isDemoMode else { return }
+            if isDemoMode {
+                syncLightbarColor(layer: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).layer : nil)
+                return
+            }
             do { try config.save() }
             catch { NSLog("Restpad: could not save settings: \(error.localizedDescription)") }
-            syncLightbarColor(layer: config.interceptEnabled ? speedState(for: hidEngine.state).layer : nil)
+            syncLightbarColor(layer: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).layer : nil)
         }
     }
 
     @Published public private(set) var telemetry: LiveTelemetrySnapshot
     @Published public private(set) var accessibilityTrusted: Bool
     @Published public var isAccessibilityDragGuideVisible: Bool = false
+    @Published public private(set) var activeExternalApp: ExternalAppContext?
+    @Published public private(set) var isAutoYielded: Bool = false
+
+    public var isEffectiveInterceptEnabled: Bool {
+        config.interceptEnabled && !isAutoYielded
+    }
     /// When true (key-recorder popover is open), DualSense keeps cursor/scroll/clicks active for UI control
     /// while suppressing controller-generated keyboard shortcuts and modifiers so they never cross-talk into recording.
     public var isRecordingShortcut: Bool = false {
@@ -65,6 +85,7 @@ public final class DualSenseCoordinator: ObservableObject {
             if isRecordingShortcut && !oldValue {
                 heldModifiers.removeAll()
                 heldShortcuts.removeAll()
+                synthesizer.cancelAllQueuedShortcuts()
                 syncHeldModifiers()
             }
         }
@@ -97,6 +118,7 @@ public final class DualSenseCoordinator: ObservableObject {
     private var touchpadContactID: UInt8?
     private var lastTouchpadX: Double = 0
     private var latchedTouchpadPressInput: GamepadInputID?
+    private var suppressTouchpadUntilRelease: Bool = false
     private var stabilizationDeadline: TimeInterval = 0
     private var lastTelemetryPublish: TimeInterval = 0
     private var lastLightbarKey: String = ""
@@ -104,6 +126,12 @@ public final class DualSenseCoordinator: ObservableObject {
     private var connectObserver: NSObjectProtocol?
     private var disconnectObserver: NSObjectProtocol?
     private var terminationObserver: NSObjectProtocol?
+    private var workspaceActivateObserver: NSObjectProtocol?
+    private var windowBecomeKeyObserver: NSObjectProtocol?
+    private var windowResignKeyObserver: NSObjectProtocol?
+    private var appResignActiveObserver: NSObjectProtocol?
+    private var lightbarReassertWorkItem: DispatchWorkItem?
+    private var isRestpadMainStudioKey: Bool = false
 
     public init() {
         self.isDemoMode = false
@@ -135,15 +163,27 @@ public final class DualSenseCoordinator: ObservableObject {
         stopTickTimer()
         trustPollTimer?.invalidate()
         trustPollTimer = nil
+        lightbarReassertWorkItem?.cancel()
+        lightbarReassertWorkItem = nil
         hidEngine.stop()
         bluetooth.stopScanningAndReconnect()
         releaseInputs()
-        for observer in [connectObserver, disconnectObserver, terminationObserver].compactMap({ $0 }) {
+        for observer in [
+            connectObserver, disconnectObserver, terminationObserver,
+            windowBecomeKeyObserver, windowResignKeyObserver, appResignActiveObserver,
+        ].compactMap({ $0 }) {
             NotificationCenter.default.removeObserver(observer)
+        }
+        if let workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivateObserver)
         }
         connectObserver = nil
         disconnectObserver = nil
         terminationObserver = nil
+        workspaceActivateObserver = nil
+        windowBecomeKeyObserver = nil
+        windowResignKeyObserver = nil
+        appResignActiveObserver = nil
     }
 
     // MARK: - Public Controls
@@ -198,6 +238,96 @@ public final class DualSenseCoordinator: ObservableObject {
         accessibilityTrusted = DesktopEventSynthesizer.isAccessibilityTrusted()
     }
 
+    public func toggleAppPauseOverride(for app: ExternalAppContext) {
+        var next = config
+        if next.shouldYield(for: app) {
+            next.pausedAppBundleIDs.remove(app.bundleID)
+            if app.isDetectedGame && next.autoYieldInGamesEnabled {
+                next.allowedGameBundleIDs.insert(app.bundleID)
+            }
+        } else {
+            next.allowedGameBundleIDs.remove(app.bundleID)
+            if !(app.isDetectedGame && next.autoYieldInGamesEnabled) {
+                next.pausedAppBundleIDs.insert(app.bundleID)
+            }
+        }
+        config = next
+    }
+
+    public func clearAppPauseOverrides() {
+        var next = config
+        next.pausedAppBundleIDs.removeAll()
+        next.allowedGameBundleIDs.removeAll()
+        config = next
+    }
+
+    package func handleExternalAppActivated(_ app: ExternalAppContext?) {
+        isRestpadMainStudioKey = false
+        activeExternalApp = app
+        recomputeAutoYield()
+        if !isAutoYielded {
+            if isDemoMode {
+                syncLightbarColor(layer: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).layer : nil, force: false)
+            } else {
+                scheduleLightbarReassert()
+            }
+        }
+    }
+
+    private func recomputeAutoYield() {
+        let nextYield = config.interceptEnabled && !isRestpadMainStudioKey && config.shouldYield(for: activeExternalApp)
+        guard nextYield != isAutoYielded else { return }
+        isAutoYielded = nextYield
+        if nextYield {
+            releaseInputs()
+            lightbarReassertWorkItem?.cancel()
+            lightbarReassertWorkItem = nil
+            lastLightbarKey = "yielded"
+            hidEngine.releaseLightbar()
+        } else {
+            latchedBindings.removeAll()
+            lastLightbarKey = ""
+            if isDemoMode {
+                syncLightbarColor(layer: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).layer : nil, force: true)
+            } else {
+                scheduleLightbarReassert()
+            }
+        }
+    }
+
+    private func scheduleLightbarReassert() {
+        guard !isDemoMode, hidEngine.state.connected, !isAutoYielded else { return }
+        let layer = isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).layer : nil
+        syncLightbarColor(layer: layer, force: true)
+        lightbarReassertWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.hidEngine.state.connected, !self.isAutoYielded else { return }
+                let activeLayer = self.isEffectiveInterceptEnabled ? self.speedState(for: self.hidEngine.state).layer : nil
+                self.syncLightbarColor(layer: activeLayer, force: true)
+            }
+        }
+        lightbarReassertWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    private func externalContext(from app: NSRunningApplication?) -> ExternalAppContext? {
+        guard let app, let bundleID = app.bundleIdentifier, !bundleID.isEmpty else { return nil }
+        if bundleID == Bundle.main.bundleIdentifier || bundleID.hasPrefix("dev.openadam.restpad") {
+            return nil
+        }
+        let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (name?.isEmpty == false) ? name! : bundleID
+        let info = app.bundleURL.flatMap { Bundle(url: $0)?.infoDictionary }
+        let isGame = ExternalAppContext.detectIsGame(bundleID: bundleID, bundleURL: app.bundleURL, infoDictionary: info)
+        return ExternalAppContext(bundleID: bundleID, localizedName: displayName, isDetectedGame: isGame)
+    }
+
+    private static func isMainStudioWindow(_ window: NSWindow?) -> Bool {
+        guard let window else { return false }
+        return window.identifier?.rawValue == "main" || window.title == "Restpad"
+    }
+
     // MARK: - Hardware Lifecycle (Background-Safe IOHIDManager + GCController Sidecar)
 
     private func observeHID() {
@@ -217,7 +347,67 @@ public final class DualSenseCoordinator: ObservableObject {
         }
         hidEngine.start()
 
-        GCController.shouldMonitorBackgroundEvents = true
+        if let initialExternal = externalContext(from: NSWorkspace.shared.frontmostApplication) {
+            activeExternalApp = initialExternal
+            recomputeAutoYield()
+        }
+
+        workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let ctx = self.externalContext(from: app) {
+                    self.handleExternalAppActivated(ctx)
+                }
+            }
+        }
+
+        windowBecomeKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let win = note.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self, Self.isMainStudioWindow(win) else { return }
+                self.isRestpadMainStudioKey = true
+                self.recomputeAutoYield()
+                self.scheduleLightbarReassert()
+            }
+        }
+
+        windowResignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let win = note.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self, Self.isMainStudioWindow(win) else { return }
+                self.isRestpadMainStudioKey = false
+                self.recomputeAutoYield()
+            }
+        }
+
+        appResignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRestpadMainStudioKey = false
+                self.recomputeAutoYield()
+                if !self.isAutoYielded {
+                    self.scheduleLightbarReassert()
+                }
+            }
+        }
+
         connectObserver = NotificationCenter.default.addObserver(
             forName: .GCControllerDidConnect,
             object: nil,
@@ -264,12 +454,19 @@ public final class DualSenseCoordinator: ObservableObject {
         bluetooth.refreshPairedDevices(isUSBConnected: connected && transport == "USB",
                                        isBTConnected: connected && transport == "Bluetooth")
         if connected {
+            lastLightbarKey = ""
             if !isDemoMode {
                 startTickTimer()
                 attachGCSidecar()
+                scheduleLightbarReassert()
+            } else {
+                syncLightbarColor(layer: isEffectiveInterceptEnabled ? speedState(for: hidEngine.state).layer : nil, force: true)
             }
         } else {
             stopTickTimer()
+            lightbarReassertWorkItem?.cancel()
+            lightbarReassertWorkItem = nil
+            lastLightbarKey = ""
             gcSidecarController = nil
             if transport == "USB" && bluetooth.status.pairedControllerAddress != nil {
                 bluetooth.beginAutoReconnectKnownController()
@@ -291,8 +488,6 @@ public final class DualSenseCoordinator: ObservableObject {
         if let ds = gp as? GCDualSenseGamepad {
             ds.touchpadButton.preferredSystemGestureState = .disabled
         }
-        lastLightbarKey = ""
-        syncLightbarColor()
     }
 
     private func startTickTimer() {
@@ -402,6 +597,12 @@ public final class DualSenseCoordinator: ObservableObject {
         synthesizer.setZoomDirection(dir, initialMagnitude: 0.08 * speedMult)
     }
 
+    private func cancelHeldShortcut(for input: GamepadInputID) {
+        if let entry = heldShortcuts.removeValue(forKey: input) {
+            synthesizer.cancelQueuedRepeats(keyCode: CGKeyCode(entry.shortcut.keyCode), flags: entry.shortcut.cgFlags)
+        }
+    }
+
     private func releaseInputs() {
         latchedBindings.removeAll()
         activeSpeedLayerOrder.removeAll()
@@ -419,6 +620,7 @@ public final class DualSenseCoordinator: ObservableObject {
         touchpadContactID = nil
         lastTouchpadX = 0
         latchedTouchpadPressInput = nil
+        suppressTouchpadUntilRelease = false
         touchpadTracker.reset()
     }
 
@@ -433,7 +635,13 @@ public final class DualSenseCoordinator: ObservableObject {
         }
 
         var currentPressed = hid.allPressedButtons
-        if currentPressed.contains(.touchpadPress) {
+        if !currentPressed.contains(.touchpadPress) {
+            suppressTouchpadUntilRelease = false
+            latchedTouchpadPressInput = nil
+        } else if suppressTouchpadUntilRelease {
+            currentPressed.remove(.touchpadPress)
+            latchedTouchpadPressInput = nil
+        } else {
             currentPressed.remove(.touchpadPress)
             let mapped: GamepadInputID
             if !config.touchpadSplitClickEnabled {
@@ -446,8 +654,6 @@ public final class DualSenseCoordinator: ObservableObject {
             }
             latchedTouchpadPressInput = mapped
             currentPressed.insert(mapped)
-        } else {
-            latchedTouchpadPressInput = nil
         }
         if hid.l2 > 0.45 || (hid.l2 >= 0.25 && pressedInputs.contains(.l2Press)) {
             currentPressed.insert(.l2Press)
@@ -475,7 +681,12 @@ public final class DualSenseCoordinator: ObservableObject {
             lastPressedInput = GamepadInputID.allCases.first(where: { currentPressed.contains($0) })
         }
 
-        if !isDemoMode && config.interceptEnabled && !accessibilityTrusted && !newlyPressed.isEmpty {
+        // When yielded to a foreground game or paused app, leave all controller buttons untouched for that app.
+        if isAutoYielded {
+            return
+        }
+
+        if !isDemoMode && isEffectiveInterceptEnabled && !accessibilityTrusted && !newlyPressed.isEmpty {
             let trustedNow = DesktopEventSynthesizer.isAccessibilityTrusted()
             accessibilityTrusted = trustedNow
             if !trustedNow && !didAutoPromptForUntrustedInput {
@@ -498,13 +709,13 @@ public final class DualSenseCoordinator: ObservableObject {
         // A pause edge owns this frame. Keep physical edges across pause until actual release.
         if !isRecordingShortcut && newlyPressed.contains(where: { resolvePress($0).binding == .toggleIntercept }) {
             config.interceptEnabled.toggle()
-        } else if config.interceptEnabled {
+        } else if isEffectiveInterceptEnabled {
             for input in newlyReleased {
                 latchedBindings[input] = nil
                 heldClicks[input] = nil
                 heldModifiers[input] = nil
                 heldZooms[input] = nil
-                heldShortcuts[input] = nil
+                cancelHeldShortcut(for: input)
             }
             for input in GamepadInputID.allCases where newlyPressed.contains(input) {
                 let resolved = resolvePress(input)
@@ -541,11 +752,11 @@ public final class DualSenseCoordinator: ObservableObject {
 
         let speed = speedState(for: hid)
         let activeLayer = speed.layer
-        let speedMult = config.interceptEnabled ? speed.mult : 1.0
+        let speedMult = isEffectiveInterceptEnabled ? speed.mult : 1.0
         let tpActive = hid.touchpadActive
         let tpPoint = CGPoint(x: hid.touchpadX, y: hid.touchpadY)
 
-        if config.interceptEnabled {
+        if isEffectiveInterceptEnabled {
             let now = uptime()
 
             let (cursorX, cursorY) = config.swapSticks ? (rx, ry) : (lx, ly)
@@ -630,7 +841,7 @@ public final class DualSenseCoordinator: ObservableObject {
             touchpadTracker.reset()
         }
 
-        syncLightbarColor(layer: config.interceptEnabled ? activeLayer : nil)
+        syncLightbarColor(layer: isEffectiveInterceptEnabled ? activeLayer : nil)
 
         let now = ProcessInfo.processInfo.systemUptime
         let buttonsChanged = telemetry.pressedInputs != pressedInputs
@@ -697,28 +908,35 @@ public final class DualSenseCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - DualSense Lightbar Subtle State Feedback
+    // MARK: - DualSense Lightbar Direct HID Feedback (Background-Safe)
 
-    private func syncLightbarColor(layer: BindingLayer? = nil) {
-        guard let light = gcSidecarController?.light else { return }
+    private func syncLightbarColor(layer: BindingLayer? = nil, force: Bool = false) {
+        guard hidEngine.state.connected else { return }
+        if isAutoYielded {
+            if force || lastLightbarKey != "yielded" {
+                lastLightbarKey = "yielded"
+                hidEngine.releaseLightbar()
+            }
+            return
+        }
         let key: String
-        let color: GCColor
+        let rgb: (UInt8, UInt8, UInt8)
         if !config.interceptEnabled {
             key = "paused"
-            color = GCColor(red: 0.25, green: 0.14, blue: 0.02)
+            rgb = (42, 22, 4)
         } else if layer == .chord {
             key = "chord"
-            color = GCColor(red: 0.88, green: 0.52, blue: 0.04)
+            rgb = (235, 136, 8)
         } else if layer == .fastChord {
             key = "fastChord"
-            color = GCColor(red: 0.48, green: 0.18, blue: 0.92)
+            rgb = (128, 46, 240)
         } else {
             key = "active"
-            color = GCColor(red: 0.08, green: 0.22, blue: 0.38)
+            rgb = (20, 56, 98)
         }
-        if key != lastLightbarKey {
+        if force || key != lastLightbarKey {
             lastLightbarKey = key
-            light.color = color
+            hidEngine.setLightbarColor(r: rgb.0, g: rgb.1, b: rgb.2)
         }
     }
 }

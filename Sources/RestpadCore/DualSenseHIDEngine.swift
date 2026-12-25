@@ -34,10 +34,16 @@ public struct DualSenseHIDState: Sendable, Equatable {
 public final class DualSenseHIDEngine {
     public private(set) var state = DualSenseHIDState()
     package var onInputReport: ((DualSenseHIDState) -> Void)?
+    package var onOutputReportSent: (([UInt8]) -> Void)?
     public var onConnectionChange: ((Bool, String, String) -> Void)?
 
     private var manager: IOHIDManager?
     private var activeID: ObjectIdentifier?
+    private var activeDevice: IOHIDDevice?
+    private var btOutputSequence: UInt8 = 0
+    private var didResetLightbarOnConnection: Bool = false
+    private var seenExtendedBluetoothReport: Bool = false
+    private var pendingBluetoothRGB: (UInt8, UInt8, UInt8)?
 
     public init() {}
 
@@ -107,6 +113,11 @@ public final class DualSenseHIDEngine {
             manager = nil
         }
         activeID = nil
+        activeDevice = nil
+        btOutputSequence = 0
+        didResetLightbarOnConnection = false
+        seenExtendedBluetoothReport = false
+        pendingBluetoothRGB = nil
         state = DualSenseHIDState()
     }
 
@@ -119,12 +130,28 @@ public final class DualSenseHIDEngine {
             ?? "USB"
         let normalizedTransport = rawTransport.lowercased().contains("bluetooth") ? "Bluetooth" : "USB"
 
+        activeDevice = device
+        if normalizedTransport == "Bluetooth" {
+            // Reading Feature Report 0x05 (calibration) switches Bluetooth DualSense out of minimal 0x01 mode
+            // into full 78-byte 0x31 input/output reports (touchpad + direct HID lightbar control).
+            var calib = [UInt8](repeating: 0, count: 41)
+            var calibLen: CFIndex = calib.count
+            _ = calib.withUnsafeMutableBytes { rawBuf in
+                guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return kIOReturnError }
+                return IOHIDDeviceGetReport(device, kIOHIDReportTypeFeature, 0x05, ptr, &calibLen)
+            }
+        }
+
         activate(ObjectIdentifier(device), name: product, transport: normalizedTransport)
     }
 
     package func activate(_ id: ObjectIdentifier, name: String, transport: String) {
         guard activeID != id else { return }
         activeID = id
+        btOutputSequence = 0
+        didResetLightbarOnConnection = false
+        seenExtendedBluetoothReport = false
+        pendingBluetoothRGB = nil
         state = DualSenseHIDState()
         state.connected = true
         state.deviceName = name
@@ -135,6 +162,11 @@ public final class DualSenseHIDEngine {
     private func handleDeviceRemoved(_ device: IOHIDDevice) {
         guard activeID == ObjectIdentifier(device) else { return }
         activeID = nil
+        activeDevice = nil
+        btOutputSequence = 0
+        didResetLightbarOnConnection = false
+        seenExtendedBluetoothReport = false
+        pendingBluetoothRGB = nil
 
         // Check if another transport/DualSense is already present (e.g., switched USB <-> BT).
         if let mgr = manager,
@@ -146,6 +178,144 @@ public final class DualSenseHIDEngine {
         let previousTransport = state.transport
         state = DualSenseHIDState()
         onConnectionChange?(false, "DualSense Wireless Controller", previousTransport)
+    }
+
+    // MARK: - Direct HID Lightbar Output Reports (Background-Safe USB 0x02 & Bluetooth 0x31)
+
+    /// Standard IEEE 802.3 reflected CRC-32 seeded with the DualSense Bluetooth HIDP header byte (`0xA2`).
+    public nonisolated static func dualsenseCRC32(seed: UInt8 = 0xA2, bytes: ArraySlice<UInt8>) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        func feed(_ byte: UInt8) {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >>= 1
+                }
+            }
+        }
+        feed(seed)
+        for b in bytes {
+            feed(b)
+        }
+        return ~crc
+    }
+
+    /// Builds a Sony DualSense HID Output Report (`0x02` 48-byte USB or `0x31` 78-byte Bluetooth + CRC-32)
+    /// following Linux `drivers/hid/hid-playstation.c` & SDL3 `SDL_hidapi_ps5.c`.
+    public nonisolated static func buildLightbarOutputReport(
+        transport: String,
+        r: UInt8,
+        g: UInt8,
+        b: UInt8,
+        releaseLEDs: Bool = false,
+        resetLightbarSetup: Bool = false,
+        btSequence: UInt8 = 0
+    ) -> [UInt8] {
+        var common = [UInt8](repeating: 0, count: 47)
+        if releaseLEDs {
+            common[1] = 0x08 // DS_OUTPUT_VALID_FLAG1_RELEASE_LEDS
+        } else {
+            common[1] = 0x04 // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE
+            common[44] = r
+            common[45] = g
+            common[46] = b
+        }
+        if resetLightbarSetup {
+            common[38] = 0x02 // DS_OUTPUT_VALID_FLAG2_LIGHTBAR_SETUP_CONTROL_ENABLE
+            common[41] = 0x02 // DS_OUTPUT_LIGHTBAR_SETUP_LIGHT_OUT
+        }
+
+        if transport == "Bluetooth" {
+            var pkt = [UInt8](repeating: 0, count: 78)
+            pkt[0] = 0x31 // DS_OUTPUT_REPORT_BT
+            pkt[1] = (btSequence & 0x0F) << 4
+            pkt[2] = 0x10 // DS_OUTPUT_TAG
+            for i in 0..<47 {
+                pkt[3 + i] = common[i]
+            }
+            let crc = dualsenseCRC32(seed: 0xA2, bytes: pkt[0..<74])
+            pkt[74] = UInt8(crc & 0xFF)
+            pkt[75] = UInt8((crc >> 8) & 0xFF)
+            pkt[76] = UInt8((crc >> 16) & 0xFF)
+            pkt[77] = UInt8((crc >> 24) & 0xFF)
+            return pkt
+        }
+
+        var pkt = [UInt8](repeating: 0, count: 48)
+        pkt[0] = 0x02 // DS_OUTPUT_REPORT_USB
+        for i in 0..<47 {
+            pkt[1 + i] = common[i]
+        }
+        return pkt
+    }
+
+    public func setLightbarColor(r: UInt8, g: UInt8, b: UInt8) {
+        guard state.connected else { return }
+        let isBT = state.transport == "Bluetooth"
+        if isBT && !seenExtendedBluetoothReport && activeDevice != nil {
+            pendingBluetoothRGB = (r, g, b)
+            return
+        }
+        pendingBluetoothRGB = nil
+
+        if !didResetLightbarOnConnection {
+            if !isBT || seenExtendedBluetoothReport || activeDevice == nil {
+                didResetLightbarOnConnection = true
+            }
+            let resetPacket = Self.buildLightbarOutputReport(
+                transport: state.transport,
+                r: 0, g: 0, b: 0,
+                releaseLEDs: true,
+                resetLightbarSetup: true,
+                btSequence: btOutputSequence
+            )
+            if isBT { btOutputSequence = (btOutputSequence + 1) & 0x0F }
+            sendOutputPacket(resetPacket)
+        }
+
+        let colorPacket = Self.buildLightbarOutputReport(
+            transport: state.transport,
+            r: r, g: g, b: b,
+            releaseLEDs: false,
+            resetLightbarSetup: false,
+            btSequence: btOutputSequence
+        )
+        if isBT { btOutputSequence = (btOutputSequence + 1) & 0x0F }
+        sendOutputPacket(colorPacket)
+    }
+
+    public func releaseLightbar() {
+        guard state.connected else { return }
+        pendingBluetoothRGB = nil
+        let isBT = state.transport == "Bluetooth"
+        let packet = Self.buildLightbarOutputReport(
+            transport: state.transport,
+            r: 0, g: 0, b: 0,
+            releaseLEDs: true,
+            resetLightbarSetup: false,
+            btSequence: btOutputSequence
+        )
+        if isBT { btOutputSequence = (btOutputSequence + 1) & 0x0F }
+        sendOutputPacket(packet)
+    }
+
+    private func sendOutputPacket(_ packet: [UInt8]) {
+        onOutputReportSent?(packet)
+        guard let device = activeDevice, !packet.isEmpty else { return }
+        let reportID = CFIndex(packet[0])
+        let res = packet.withUnsafeBytes { rawBuf -> IOReturn in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return kIOReturnError }
+            return IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, reportID, ptr, packet.count)
+        }
+        if res != kIOReturnSuccess && state.transport == "USB" && packet.count == 48 {
+            let padded = packet + [UInt8](repeating: 0, count: 15)
+            _ = padded.withUnsafeBytes { rawBuf -> IOReturn in
+                guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return kIOReturnError }
+                return IOHIDDeviceSetReport(device, kIOHIDReportTypeOutput, reportID, ptr, padded.count)
+            }
+        }
     }
 
     // MARK: - Raw Report Parsing
@@ -160,7 +330,15 @@ public final class DualSenseHIDEngine {
         let start: Int, triggers: Int, buttons: Int
         switch (bytes.first, bytes.count) {
         case (0x01, 64): (start, triggers, buttons) = (1, 5, 8)   // USB
-        case (0x31, 78): (start, triggers, buttons) = (2, 6, 9)   // Extended Bluetooth
+        case (0x31, 78):
+            (start, triggers, buttons) = (2, 6, 9)   // Extended Bluetooth
+            if !seenExtendedBluetoothReport {
+                seenExtendedBluetoothReport = true
+                if let (r, g, b) = pendingBluetoothRGB {
+                    pendingBluetoothRGB = nil
+                    setLightbarColor(r: r, g: g, b: b)
+                }
+            }
         case (0x01, 10), (0x01, 78): (start, triggers, buttons) = (1, 8, 5) // Basic Bluetooth
         default: return
         }

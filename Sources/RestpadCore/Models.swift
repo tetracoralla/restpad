@@ -495,6 +495,9 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
     public var stageThemeID: String
     public var chordScrollStickMode: ScrollStickGearMode
     public var fastChordScrollStickMode: ScrollStickGearMode
+    public var autoYieldInGamesEnabled: Bool
+    public var pausedAppBundleIDs: Set<String>
+    public var allowedGameBundleIDs: Set<String>
     public var bindings: [GamepadInputID: ButtonBinding]
     public var chordBindings: [GamepadInputID: ButtonBinding]
     public var fastChordBindings: [GamepadInputID: ButtonBinding]
@@ -504,6 +507,7 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
         case touchpadCursorEnabled, touchpadSensitivity, touchpadSplitClickEnabled
         case clickStabilizationEnabled, invertScroll, swapSticks, hudClearedZenMode, language, stageThemeID
         case chordScrollStickMode, fastChordScrollStickMode
+        case autoYieldInGamesEnabled, pausedAppBundleIDs, allowedGameBundleIDs
         case bindings, chordBindings, fastChordBindings
     }
 
@@ -554,6 +558,9 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
         stageThemeID: String = StageThemePreset.constructRipple.rawValue,
         chordScrollStickMode: ScrollStickGearMode = .pinchZoom,
         fastChordScrollStickMode: ScrollStickGearMode = .variableScroll,
+        autoYieldInGamesEnabled: Bool = true,
+        pausedAppBundleIDs: Set<String> = [],
+        allowedGameBundleIDs: Set<String> = [],
         bindings: [GamepadInputID: ButtonBinding] = RestpadConfig.defaultBindings,
         chordBindings: [GamepadInputID: ButtonBinding] = RestpadConfig.defaultChordBindings,
         fastChordBindings: [GamepadInputID: ButtonBinding] = [:]
@@ -575,6 +582,9 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
         self.stageThemeID = stageThemeID
         self.chordScrollStickMode = chordScrollStickMode
         self.fastChordScrollStickMode = fastChordScrollStickMode
+        self.autoYieldInGamesEnabled = autoYieldInGamesEnabled
+        self.pausedAppBundleIDs = pausedAppBundleIDs
+        self.allowedGameBundleIDs = allowedGameBundleIDs
         self.bindings = bindings
         self.chordBindings = chordBindings
         self.fastChordBindings = fastChordBindings
@@ -610,6 +620,9 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
         stageThemeID = read(.stageThemeID, StageThemePreset.constructRipple.rawValue)
         chordScrollStickMode = read(.chordScrollStickMode, .pinchZoom)
         fastChordScrollStickMode = read(.fastChordScrollStickMode, .variableScroll)
+        autoYieldInGamesEnabled = read(.autoYieldInGamesEnabled, autoYieldInGamesEnabled)
+        pausedAppBundleIDs = read(.pausedAppBundleIDs, pausedAppBundleIDs)
+        allowedGameBundleIDs = read(.allowedGameBundleIDs, allowedGameBundleIDs)
 
         // Codable stores enum-keyed dictionaries as alternating keys and values.
         if c.contains(.bindings) {
@@ -842,6 +855,17 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
         }
     }
 
+    public func shouldYield(for app: ExternalAppContext?) -> Bool {
+        guard let app, !app.bundleID.isEmpty else { return false }
+        if pausedAppBundleIDs.contains(app.bundleID) {
+            return true
+        }
+        if autoYieldInGamesEnabled && app.isDetectedGame && !allowedGameBundleIDs.contains(app.bundleID) {
+            return true
+        }
+        return false
+    }
+
     public static func resolveConfigURL(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
@@ -897,6 +921,67 @@ public struct RestpadConfig: Codable, Equatable, Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(self)
         try data.write(to: url, options: .atomic)
+    }
+}
+
+// MARK: - Frontmost Application & Game Auto-Yield Classifier
+
+public struct ExternalAppContext: Equatable, Sendable {
+    public var bundleID: String
+    public var localizedName: String
+    public var isDetectedGame: Bool
+
+    public init(bundleID: String, localizedName: String, isDetectedGame: Bool) {
+        self.bundleID = bundleID
+        self.localizedName = localizedName
+        self.isDetectedGame = isDetectedGame
+    }
+
+    private static let nonGameBundleIDs: Set<String> = [
+        "com.apple.finder",
+        "com.apple.safari",
+        "com.apple.systempreferences",
+        "com.apple.terminal",
+        "com.apple.dt.xcode",
+        "com.valvesoftware.steam",
+    ]
+
+    private static let knownGameBundlePrefixes: [String] = [
+        "com.mihoyo.",
+        "com.hoyoverse.",
+        "io.playcover.",
+        "com.valvesoftware.steam.app.",
+        "org.openemu.",
+        "org.ryujinx.",
+        "org.dolphin-emu.",
+        "org.ppsspp.",
+        "com.retroarch.",
+        "net.rpcs3.",
+    ]
+
+    public static func detectIsGame(
+        bundleID: String,
+        bundleURL: URL? = nil,
+        infoDictionary: [String: Any]? = nil
+    ) -> Bool {
+        let id = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !id.isEmpty, !id.hasPrefix("dev.openadam.restpad"), !nonGameBundleIDs.contains(id) else {
+            return false
+        }
+        if let cat = (infoDictionary?["LSApplicationCategoryType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if cat == "public.app-category.games" || (cat.hasPrefix("public.app-category.") && cat.hasSuffix("-games")) {
+                return true
+            }
+        }
+        if infoDictionary?["GCSupportedGameControllers"] != nil {
+            return true
+        }
+        if let path = bundleURL?.path.lowercased() {
+            if path.contains("/steam/steamapps/common/") || path.contains("/epic games/") || path.contains("/heroic/") {
+                return true
+            }
+        }
+        return knownGameBundlePrefixes.contains(where: { id.hasPrefix($0) })
     }
 }
 

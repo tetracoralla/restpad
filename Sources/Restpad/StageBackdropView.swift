@@ -227,8 +227,7 @@ enum StageSVGCache {
 
 @MainActor
 final class StageThemeDirectoryWatcher {
-    private var fileDescriptor: CInt = -1
-    private var source: DispatchSourceFileSystemObject?
+    private var sources: [DispatchSourceFileSystemObject] = []
 
     func watch(directoryURL: URL, onChange: @escaping @MainActor () -> Void) {
         stop()
@@ -236,28 +235,43 @@ final class StageThemeDirectoryWatcher {
         guard FileManager.default.fileExists(atPath: directoryURL.path, isDirectory: &isDir), isDir.boolValue else {
             return
         }
-        let fd = open(directoryURL.path, O_EVTONLY)
-        guard fd >= 0 else { return }
-        fileDescriptor = fd
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd,
-            eventMask: [.write, .delete, .rename, .attrib],
-            queue: .main
-        )
-        src.setEventHandler {
-            Task { @MainActor in onChange() }
+        var targetDirs: [URL] = [directoryURL]
+        if let children = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for child in children {
+                var childIsDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: child.path, isDirectory: &childIsDir), childIsDir.boolValue {
+                    targetDirs.append(child)
+                }
+            }
         }
-        src.setCancelHandler {
-            close(fd)
+        for dirURL in targetDirs {
+            let fd = open(dirURL.path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let src = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .delete, .rename, .attrib],
+                queue: .main
+            )
+            src.setEventHandler {
+                Task { @MainActor in onChange() }
+            }
+            src.setCancelHandler {
+                close(fd)
+            }
+            sources.append(src)
+            src.resume()
         }
-        source = src
-        src.resume()
     }
 
     func stop() {
-        source?.cancel()
-        source = nil
-        fileDescriptor = -1
+        for src in sources {
+            src.cancel()
+        }
+        sources.removeAll()
     }
 
     isolated deinit {

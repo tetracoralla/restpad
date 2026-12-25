@@ -59,6 +59,50 @@ struct MenuBarPopoverView: View {
             .padding(.vertical, 7)
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(SpatialTheme.cardSubtleFill))
 
+            if coordinator.config.interceptEnabled, let app = coordinator.activeExternalApp {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(coordinator.isAutoYielded ? SpatialTheme.amber : SpatialTheme.inkMuted.opacity(0.45))
+                        .frame(width: 5.5, height: 5.5)
+                    Text(coordinator.isAutoYielded
+                        ? lang.pick("已让出 · \(app.localizedName)", "Yielded · \(app.localizedName)")
+                        : app.localizedName)
+                        .font(.system(size: 11, weight: coordinator.isAutoYielded ? .medium : .regular))
+                        .foregroundStyle(coordinator.isAutoYielded ? SpatialTheme.amber : SpatialTheme.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 6)
+                    Button {
+                        coordinator.toggleAppPauseOverride(for: app)
+                    } label: {
+                        Text(coordinator.isAutoYielded
+                            ? lang.pick("恢复控制", "Allow Here")
+                            : lang.pick("在此应用暂停", "Pause Here"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(coordinator.isAutoYielded ? SpatialTheme.cobalt : SpatialTheme.inkSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule().fill(coordinator.isAutoYielded ? SpatialTheme.cobaltSoft : Color.white)
+                            )
+                            .overlay(
+                                Capsule().strokeBorder(
+                                    coordinator.isAutoYielded ? SpatialTheme.cobalt.opacity(0.24) : SpatialTheme.hairline,
+                                    lineWidth: 0.9
+                                )
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(coordinator.isAutoYielded ? SpatialTheme.amberSoft.opacity(0.75) : SpatialTheme.cardSubtleFill.opacity(0.65))
+                )
+            }
+
             if !coordinator.accessibilityTrusted {
                 SpatialPillButton(
                     title: lang.pick("拖拽授权以启用控制", "Grant Accessibility"),

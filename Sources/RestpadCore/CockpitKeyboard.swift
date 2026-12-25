@@ -207,7 +207,7 @@ package final class CockpitKeyboard: NSView {
     private var symbolicHotKeyToken: UnsafeMutableRawPointer?
     private var eventTap: CFMachPort?
     private var eventTapSource: CFRunLoopSource?
-    private var swallowedKeyCode: UInt16?
+    private var swallowedKeyCodes: Set<UInt16> = []
     private var pushSymbolicHotKeyHook: () -> UnsafeMutableRawPointer? = {
         PushSymbolicHotKeyMode(OptionBits(kHIHotKeyModeAllDisabled))
     }
@@ -324,7 +324,7 @@ package final class CockpitKeyboard: NSView {
             isCapturingSystemShortcuts = false
         }
         removeEventTap()
-        swallowedKeyCode = nil
+        swallowedKeyCodes.removeAll()
     }
 
     private func installEventTap() {
@@ -385,19 +385,23 @@ package final class CockpitKeyboard: NSView {
     /// Returns `true` when the event must be swallowed before system launchers or AppKit see it.
     package func handleCGEvent(type: CGEventType, cgEvent: CGEvent) -> Bool {
         let keyCode = UInt16(cgEvent.getIntegerValueField(.keyboardEventKeycode))
+        let isSynthesized = cgEvent.getIntegerValueField(.eventSourceUserData) == DesktopEventSynthesizer.synthesizedEventTag
         if type == .keyUp {
-            if let swallowed = swallowedKeyCode, swallowed == keyCode {
-                swallowedKeyCode = nil
+            if swallowedKeyCodes.remove(keyCode) != nil {
                 return true
             }
-            if recordingInput != nil {
+            if recordingInput != nil && isSynthesized {
                 return true
             }
             return false
         }
         guard recordingInput != nil else { return false }
-        if cgEvent.getIntegerValueField(.eventSourceUserData) == DesktopEventSynthesizer.synthesizedEventTag {
-            return type == .keyDown || type == .keyUp
+        if isSynthesized {
+            if type == .keyDown {
+                swallowedKeyCodes.insert(keyCode)
+                return true
+            }
+            return false
         }
         switch type {
         case .flagsChanged:
@@ -409,7 +413,7 @@ package final class CockpitKeyboard: NSView {
             if let nsEvent = NSEvent(cgEvent: cgEvent) {
                 _ = handle(nsEvent)
             }
-            swallowedKeyCode = keyCode
+            swallowedKeyCodes.insert(keyCode)
             return true
         default:
             return false

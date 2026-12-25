@@ -217,9 +217,20 @@ public final class BluetoothCoordinator: NSObject, ObservableObject, IOBluetooth
     @objc nonisolated func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
         guard let device else { return }
         let id = ObjectIdentifier(device)
+        let address = device.addressString
         Task { @MainActor [weak self] in
-            guard let self, let connecting = self.connecting, ObjectIdentifier(connecting) == id else { return }
-            self.connecting = nil
+            guard let self else { return }
+            let matchedConnecting = self.connecting.map { ObjectIdentifier($0) == id } ?? false
+            if self.status.isUSBConnected && status == kIOReturnSuccess {
+                if matchedConnecting, let connecting = self.connecting {
+                    connecting.closeConnection()
+                } else if let address {
+                    IOBluetoothDevice(addressString: address)?.closeConnection()
+                }
+            }
+            if matchedConnecting {
+                self.connecting = nil
+            }
         }
     }
 
@@ -231,9 +242,26 @@ public final class BluetoothCoordinator: NSObject, ObservableObject, IOBluetooth
         status.detailText = "检测到已拔线 · 按一下中间 PS 键，正在后台自动握手蓝牙…"
         autoReconnectTask = Task { @MainActor [weak self] in
             for _ in 0..<10 {
-                guard !Task.isCancelled, self?.status.pairedControllerAddress == addr else { return }
+                let shouldContinue: Bool = {
+                    guard !Task.isCancelled, let self,
+                          self.status.pairedControllerAddress == addr,
+                          !self.status.isUSBConnected,
+                          !self.status.isBluetoothConnected else { return false }
+                    if !self.isDemoMode && IOBluetoothHostController.default()?.powerState != kBluetoothHCIPowerStateON {
+                        self.refreshPairedDevices(isUSBConnected: self.status.isUSBConnected, isBTConnected: self.status.isBluetoothConnected)
+                        return false
+                    }
+                    return true
+                }()
+                guard shouldContinue else { return }
                 attempt(addr)
                 do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.autoReconnectTask = nil
+            if self.status.phase == .waitingForPSWake && !self.status.isUSBConnected && !self.status.isBluetoothConnected {
+                self.status.phase = .standbyUnplugged
+                self.status.detailText = "手柄尚未唤醒 · 按一下 PS 键，或同按 Create + PS 3 秒重新配对"
             }
         }
     }
@@ -294,17 +322,23 @@ public final class BluetoothCoordinator: NSObject, ObservableObject, IOBluetooth
     }
 
     public nonisolated func deviceInquiryComplete(_ sender: IOBluetoothDeviceInquiry!, error: IOReturn, aborted: Bool) {
-        guard let sender, !aborted else { return }
+        guard let sender else { return }
         let id = ObjectIdentifier(sender)
         Task { @MainActor [weak self] in
             guard let self, let inquiry = self.inquiry, ObjectIdentifier(inquiry) == id else { return }
-            // Unnamed devices can acquire their names after the initial discovery callback.
-            self.pairDiscoveredDevice(in: id)
-            guard self.inquiry === inquiry else { return }
+            if !aborted {
+                // Unnamed devices can acquire their names after the initial discovery callback.
+                self.pairDiscoveredDevice(in: id)
+                guard self.inquiry === inquiry else { return }
+            }
             inquiry.delegate = nil
             self.inquiry = nil
-            self.status.phase = .notFoundBlink
-            self.status.detailText = "同时按住左上角 Create + 正中 PS 键 3 秒直到蓝灯双闪"
+            if aborted {
+                self.refreshPairedDevices(isUSBConnected: self.status.isUSBConnected, isBTConnected: self.status.isBluetoothConnected)
+            } else {
+                self.status.phase = .notFoundBlink
+                self.status.detailText = "同时按住左上角 Create + 正中 PS 键 3 秒直到蓝灯双闪"
+            }
         }
     }
 

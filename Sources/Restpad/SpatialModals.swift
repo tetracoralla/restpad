@@ -314,6 +314,34 @@ struct SettingsModalView: View {
                                     title: lang.pick("点击瞬间防抖锁稳", "Stabilize cursor on click"),
                                     isOn: $coordinator.config.clickStabilizationEnabled
                                 )
+                                compactToggleRow(
+                                    title: lang.pick("进入游戏自动让出手柄", "Auto-yield controller in games"),
+                                    isOn: $coordinator.config.autoYieldInGamesEnabled
+                                )
+                                let overrideCount = coordinator.config.pausedAppBundleIDs.count
+                                    + coordinator.config.allowedGameBundleIDs.count
+                                if overrideCount > 0 {
+                                    HStack(spacing: 8) {
+                                        Text(lang.pick("已记住 \(overrideCount) 个应用暂停例外", "\(overrideCount) per-app pause override(s)"))
+                                            .font(.system(size: 11, weight: .regular))
+                                            .foregroundStyle(SpatialTheme.inkMuted)
+                                        Spacer()
+                                        Button {
+                                            coordinator.clearAppPauseOverrides()
+                                        } label: {
+                                            Text(lang.pick("清空", "Reset"))
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(SpatialTheme.inkSecondary)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(Capsule().fill(SpatialTheme.cardSubtleFill))
+                                                .overlay(Capsule().strokeBorder(SpatialTheme.hairline, lineWidth: 0.9))
+                                                .contentShape(Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.top, 2)
+                                }
                             }
                         }
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -841,6 +869,12 @@ struct BluetoothWizardModalView: View {
         }
         .frame(width: 500)
         .onAppear {
+            bluetooth.refreshPairedDevices(
+                isUSBConnected: coordinator.telemetry.connected && coordinator.telemetry.transport == "USB",
+                isBTConnected: coordinator.telemetry.connected && coordinator.telemetry.transport == "Bluetooth"
+            )
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             bluetooth.refreshPairedDevices(
                 isUSBConnected: coordinator.telemetry.connected && coordinator.telemetry.transport == "USB",
                 isBTConnected: coordinator.telemetry.connected && coordinator.telemetry.transport == "Bluetooth"

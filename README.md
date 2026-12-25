@@ -32,7 +32,7 @@ brew install --cask tetracoralla/tap/restpad
 
 ### Option 2: Prebuilt Release (No Xcode Needed)
 
-Download `Restpad-v0.4.0-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/restpad/releases/latest), unzip it, and move `Restpad.app` into `/Applications` or `~/Applications`.
+Download `Restpad-v0.5.0-macos-arm64.zip` from [GitHub Releases](https://github.com/tetracoralla/restpad/releases/latest), unzip it, and move `Restpad.app` into `/Applications` or `~/Applications`.
 
 *(Prebuilt releases are ad-hoc signed rather than notarized with a paid Apple Developer certificate. If you unzip manually outside Homebrew and macOS Gatekeeper blocks first launch, run `xattr -dr com.apple.quarantine /Applications/Restpad.app` or allow it once in System Settings → Privacy & Security.)*
 
@@ -49,7 +49,8 @@ Grant **Accessibility** permission on first launch (Restpad guides you with a fl
 
 ## Highlights
 
-- **120Hz Background Kernel HID (`IOHIDManager`)**: Reads DualSense sticks, triggers, buttons, and touchpad directly over USB-C and Bluetooth regardless of the focused app — with built-in Bluetooth pairing status and zero background polling bloat.
+- **120Hz Background Kernel HID (`IOHIDManager`) & Direct-HID Lightbar**: Reads DualSense sticks, triggers, buttons, and touchpad directly over USB-C and Bluetooth regardless of the focused app, while driving the DualSense lightbar over direct HID output reports (`0x02` USB / `0x31` Bluetooth + CRC-32) so Gear 1 / Gear 2 lightbar feedback stays live across every background window.
+- **Zero-Config Auto-Yield in Games**: Automatically yields desktop interception and hands lightbar control cleanly to foreground macOS games (App Store / Steam / emulators), with 1-click **Pause Here / Allow Here** overrides right in the menu bar popover.
 - **In-Place Universal Shortcut Recording & 2-Stage Gears**: Click any physical control on the 3D stage to record mouse buttons, modifier holds, double-tap `fn` / `⌥` / `⌘`, or system-intercepted shortcuts (including `⌘Space`) across Base, Gear 1 (orange `L2`), and Gear 2 (violet `R2`) layers. Configure each Gear's scroll stick independently as **Trackpad Pinch Zoom**, **Scaled Scroll**, or **`⌘ + Wheel`**.
 - **Pure-White 3D Spatial Stage & 15 Built-In Skins**: Procedurally generated vector DualSense line-art with pointer-tracking 3D parallax, exact `3×3` planar homography hit-testing, 15 physics & game-realm skins (*Ripple*, *Dipole*, *Orbits*, *Prism*, *Arcana*, *Outlands*, and more), and **`⌘\` Zen Mode**.
 - **Live Bilingual UI (English / 中文)**: Automatically follows macOS language (`zh*` / `yue*` → Chinese; all other languages → English) and switches live in Settings.

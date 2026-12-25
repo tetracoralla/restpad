@@ -344,8 +344,20 @@ public final class DesktopEventSynthesizer {
         enqueue((target.virtualKeyCode, target.cgFlag, true, false))
     }
 
+    public func cancelQueuedRepeats(keyCode: CGKeyCode, flags: CGEventFlags) {
+        let cleanFlags = flags.intersection(KeyShortcut.modifierMask)
+        pending.removeAll { $0.isRepeat && $0.code == keyCode && $0.flags == cleanFlags }
+    }
+
+    public func cancelAllQueuedShortcuts() {
+        pending.removeAll()
+    }
+
     // Keep the release and both halves of a double tap together, even for simultaneous inputs.
     private func enqueue(_ stroke: Stroke) {
+        if stroke.isRepeat && pending.reduce(0, { $0 + ($1.isRepeat ? 1 : 0) }) >= 32 {
+            return
+        }
         pending.append(stroke)
         guard keyboardTask == nil else { return }
         keyboardTask = Task { [weak self] in
@@ -357,7 +369,8 @@ public final class DesktopEventSynthesizer {
                     }
                     guard !Task.isCancelled else { return }
                     self?.send(next, down: true)
-                    do { try await Task.sleep(for: .milliseconds(next.doubleTap ? 35 : 24)) } catch { return }
+                    let holdMs = next.doubleTap ? 35 : (next.isRepeat ? 10 : 24)
+                    do { try await Task.sleep(for: .milliseconds(holdMs)) } catch { return }
                     guard !Task.isCancelled else { return }
                     self?.send(next, down: false)
                 }

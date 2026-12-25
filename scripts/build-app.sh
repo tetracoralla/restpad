@@ -89,8 +89,8 @@ cat >"$APP/Contents/Info.plist" <<EOF
     <key>CFBundleDisplayName</key><string>$NAME</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.4.0</string>
-    <key>CFBundleVersion</key><string>4</string>
+    <key>CFBundleShortVersionString</key><string>0.5.0</string>
+    <key>CFBundleVersion</key><string>5</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -226,6 +226,10 @@ if [ "$INSTALL" -eq 1 ]; then
                 sleep 0.1
                 i=$((i + 1))
             done
+            if kill -0 "$OLD_PID" 2>/dev/null; then
+                kill -KILL "$OLD_PID" 2>/dev/null || true
+                sleep 0.2
+            fi
         done
     fi
 

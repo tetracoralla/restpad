@@ -145,7 +145,7 @@ struct RestpadApp: App {
         } label: {
             HStack(spacing: 4) {
                 SpatialIcon(kind: .gamepad, size: 16, strokeWidth: 1.85)
-                if !coordinator.config.interceptEnabled {
+                if !coordinator.isEffectiveInterceptEnabled {
                     Text("II")
                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                 }

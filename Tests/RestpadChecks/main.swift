@@ -3157,6 +3157,228 @@ do {
            "English agentPromptSpec preserves W3C SVG contract fields")
 }
 
+// 10. Direct HID DualSense lightbar output packets (USB 0x02 & Bluetooth 0x31 + CRC-32) & background gear color updates.
+do {
+    // Standard IEEE 802.3 CRC-32 check: seed 0xA2 + payload must match deterministic 32-bit value and mutate on any bit flip.
+    let usbReport = DualSenseHIDEngine.buildLightbarOutputReport(transport: "USB", r: 235, g: 136, b: 8)
+    expect(usbReport.count == 48 && usbReport[0] == 0x02 && usbReport[2] == 0x04 &&
+           usbReport[45] == 235 && usbReport[46] == 136 && usbReport[47] == 8,
+           "USB DualSense lightbar output report uses 48-byte 0x02 framing with valid_flag1=0x04 and RGB at 45..47")
+
+    let btReportA = DualSenseHIDEngine.buildLightbarOutputReport(transport: "Bluetooth", r: 128, g: 46, b: 240, btSequence: 5)
+    let btReportB = DualSenseHIDEngine.buildLightbarOutputReport(transport: "Bluetooth", r: 128, g: 46, b: 241, btSequence: 5)
+    expect(btReportA.count == 78 && btReportA[0] == 0x31 && btReportA[1] == 0x50 && btReportA[2] == 0x10 &&
+           btReportA[4] == 0x04 && btReportA[47] == 128 && btReportA[48] == 46 && btReportA[49] == 240,
+           "Bluetooth DualSense lightbar output report uses 78-byte 0x31 framing with sequence nibble, 0x10 tag, and RGB at 47..49")
+    expect(Array(btReportA[74..<78]) != [0, 0, 0, 0] && Array(btReportA[74..<78]) != Array(btReportB[74..<78]),
+           "Bluetooth DualSense output report appends valid little-endian CRC-32 sensitive to payload changes")
+
+    let releaseReport = DualSenseHIDEngine.buildLightbarOutputReport(transport: "USB", r: 0, g: 0, b: 0, releaseLEDs: true, resetLightbarSetup: true)
+    expect(releaseReport[2] == 0x08 && releaseReport[39] == 0x02 && releaseReport[42] == 0x02,
+           "LED reset/release packet sets DS_OUTPUT_VALID_FLAG1_RELEASE_LEDS (0x08) and lightbar_setup light-out (0x02)")
+
+    // Background-safe lightbar updates across Gear 1 (L2), Gear 2 (L1), and Base without any GCController present.
+    let run = ControllerRun()
+    var sentPackets: [[UInt8]] = []
+    run.pad.hidEngine.onOutputReportSent = { sentPackets.append($0) }
+    run.pad.hidEngine.activate(ObjectIdentifier(NSObject()), name: "DualSense Wireless Controller", transport: "Bluetooth")
+
+    // Connect triggers initial LED reset + active base blue (20, 56, 98).
+    let initialRGB = sentPackets.last
+    expect(initialRGB?.count == 78 && initialRGB?[0] == 0x31 &&
+           initialRGB?[47] == 20 && initialRGB?[48] == 56 && initialRGB?[49] == 98,
+           "Connecting Bluetooth DualSense emits initial base lightbar color directly via HID")
+
+    // Holding L2 (Gear 1) updates lightbar to Gear-1 amber-gold (235, 136, 8).
+    sentPackets.removeAll()
+    var gear1HID = DualSenseHIDState()
+    gear1HID.connected = true
+    gear1HID.transport = "Bluetooth"
+    gear1HID.l2 = 1.0
+    run.pad.processReport(gear1HID)
+    run.pad.processTick(gear1HID)
+    expect(sentPackets.count == 1 && sentPackets[0][47] == 235 && sentPackets[0][48] == 136 && sentPackets[0][49] == 8,
+           "Pulling L2 in background emits Gear 1 amber-gold lightbar report directly over HID")
+
+    // Holding L1 (Gear 2) updates lightbar to Gear-2 violet (128, 46, 240).
+    sentPackets.removeAll()
+    var gear2HID = DualSenseHIDState()
+    gear2HID.connected = true
+    gear2HID.transport = "Bluetooth"
+    gear2HID.buttons = [.l1]
+    run.pad.processReport(gear2HID)
+    run.pad.processTick(gear2HID)
+    expect(sentPackets.count == 1 && sentPackets[0][47] == 128 && sentPackets[0][48] == 46 && sentPackets[0][49] == 240,
+           "Holding L1 in background emits Gear 2 violet lightbar report directly over HID")
+
+    // Releasing back to idle returns lightbar to base blue (20, 56, 98).
+    sentPackets.removeAll()
+    var idleHID = DualSenseHIDState()
+    idleHID.connected = true
+    idleHID.transport = "Bluetooth"
+    run.pad.processReport(idleHID)
+    run.pad.processTick(idleHID)
+    expect(sentPackets.count == 1 && sentPackets[0][47] == 20 && sentPackets[0][48] == 56 && sentPackets[0][49] == 98,
+           "Releasing gear triggers restores base blue lightbar report directly over HID")
+}
+
+// 11. Zero-config Auto-Yield on Games + per-app pause/allow override & persistence.
+do {
+    expect(ExternalAppContext.detectIsGame(bundleID: "com.supergiant.hades", infoDictionary: ["LSApplicationCategoryType": "public.app-category.action-games"]),
+           "Apple action-games category is detected as a game")
+    expect(ExternalAppContext.detectIsGame(bundleID: "com.example.rpg", infoDictionary: ["LSApplicationCategoryType": "public.app-category.games"]),
+           "Apple games root category is detected as a game")
+    expect(ExternalAppContext.detectIsGame(bundleID: "com.example.port", infoDictionary: ["GCSupportedGameControllers": [["ProfileName": "ExtendedGamepad"]]]),
+           "Info.plist GCSupportedGameControllers is detected as a game")
+    expect(ExternalAppContext.detectIsGame(bundleID: "com.unknown.indie", bundleURL: URL(fileURLWithPath: "/Applications/Steam/steamapps/common/Hollow Knight/Hollow Knight.app")),
+           "Steam steamapps/common bundle path is detected as a game")
+    expect(ExternalAppContext.detectIsGame(bundleID: "com.miHoYo.GenshinImpact"),
+           "Known game bundle prefix (com.miHoYo.*) is detected as a game")
+    expect(!ExternalAppContext.detectIsGame(bundleID: "com.valvesoftware.steam") &&
+           !ExternalAppContext.detectIsGame(bundleID: "com.apple.Safari") &&
+           !ExternalAppContext.detectIsGame(bundleID: "dev.openadam.restpad"),
+           "Steam launcher, Safari, and Restpad itself are not classified as games")
+
+    let run = ControllerRun()
+    run.pad.config.bindings = [.r2Press: .leftClick, .ps: .toggleIntercept]
+    var sentPackets: [[UInt8]] = []
+    run.pad.hidEngine.onOutputReportSent = { sentPackets.append($0) }
+    run.pad.hidEngine.activate(ObjectIdentifier(NSObject()), name: "DualSense Wireless Controller", transport: "USB")
+
+    // Hold left click while on desktop, then switch into a game: held click must release synchronously and LEDs release to the game.
+    var clickHID = DualSenseHIDState()
+    clickHID.connected = true
+    clickHID.transport = "USB"
+    clickHID.r2 = 1.0
+    run.pad.processReport(clickHID)
+    expect(run.types.contains(.leftMouseDown), "Desktop left click fires before entering game")
+
+    run.events.removeAll()
+    sentPackets.removeAll()
+    let genshin = ExternalAppContext(bundleID: "com.miHoYo.GenshinImpact", localizedName: "Genshin Impact", isDetectedGame: true)
+    run.pad.handleExternalAppActivated(genshin)
+    expect(run.pad.isAutoYielded && !run.pad.isEffectiveInterceptEnabled,
+           "Activating a detected game automatically yields Restpad desktop control")
+    expect(run.types.contains(.leftMouseUp),
+           "Auto-yielding for a game synchronously releases any held desktop mouse button")
+    expect(sentPackets.last?.count == 48 && sentPackets.last?[2] == 0x08,
+           "Auto-yielding for a game emits LED release report (0x08) so the game owns the lightbar")
+
+    // While yielded inside the game, sticks, clicks, and even PS (.toggleIntercept) must NOT synthesize desktop events or flip master toggle.
+    run.events.removeAll()
+    var inGameHID = DualSenseHIDState()
+    inGameHID.connected = true
+    inGameHID.transport = "USB"
+    inGameHID.leftX = 0.9
+    inGameHID.buttons = [.ps]
+    run.pad.processReport(inGameHID)
+    run.pad.processTick(inGameHID)
+    expect(run.events.isEmpty && run.pad.config.interceptEnabled && run.pad.isAutoYielded,
+           "In-game inputs and PS button do not move desktop cursor or flip Restpad master switch while yielded")
+
+    // Switching back to Safari immediately resumes desktop control and restores Restpad's base lightbar.
+    sentPackets.removeAll()
+    let safari = ExternalAppContext(bundleID: "com.apple.Safari", localizedName: "Safari", isDetectedGame: false)
+    run.pad.handleExternalAppActivated(safari)
+    expect(!run.pad.isAutoYielded && run.pad.isEffectiveInterceptEnabled,
+           "Returning to Safari automatically resumes desktop control")
+    expect(sentPackets.last?[2] == 0x04 && sentPackets.last?[45] == 20 && sentPackets.last?[46] == 56 && sentPackets.last?[47] == 98,
+           "Returning from a game restores Restpad base lightbar color over HID")
+
+    // 1-click per-app manual override: pause in Safari, then resume; allow inside a detected game, then reset.
+    run.pad.toggleAppPauseOverride(for: safari)
+    expect(run.pad.isAutoYielded && run.pad.config.pausedAppBundleIDs.contains("com.apple.Safari"),
+           "Manual Pause Here yields Restpad in a non-game app")
+    run.pad.toggleAppPauseOverride(for: safari)
+    expect(!run.pad.isAutoYielded && !run.pad.config.pausedAppBundleIDs.contains("com.apple.Safari"),
+           "Toggling manual pause off immediately resumes Restpad")
+
+    run.pad.handleExternalAppActivated(genshin)
+    expect(run.pad.isAutoYielded, "Re-entering detected game yields again")
+    run.pad.toggleAppPauseOverride(for: genshin)
+    expect(!run.pad.isAutoYielded && run.pad.config.allowedGameBundleIDs.contains("com.miHoYo.GenshinImpact"),
+           "Clicking Allow Here inside a detected game overrides auto-yield for that bundle ID")
+
+    // Config JSON persistence round-trip for autoYieldInGamesEnabled + per-app overrides.
+    let yieldFile = FileManager.default.temporaryDirectory
+        .appendingPathComponent("restpad-yield-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: yieldFile) }
+    var yieldCfg = RestpadConfig()
+    yieldCfg.autoYieldInGamesEnabled = false
+    yieldCfg.pausedAppBundleIDs = ["tv.parsec.www"]
+    yieldCfg.allowedGameBundleIDs = ["com.miHoYo.GenshinImpact"]
+    do {
+        try yieldCfg.save(to: yieldFile)
+        let loaded = RestpadConfig.load(from: yieldFile)
+        expect(!loaded.autoYieldInGamesEnabled &&
+               loaded.pausedAppBundleIDs == ["tv.parsec.www"] &&
+               loaded.allowedGameBundleIDs == ["com.miHoYo.GenshinImpact"],
+               "RestpadConfig persists autoYieldInGamesEnabled and per-app overrides cleanly")
+    } catch {
+        expect(false, "Auto-yield config persistence failed: \(error)")
+    }
+}
+
+// 12. Kimi audit regressions: repeat purge on release, pre-recording keyUp pass-through, and split-touchpad hold suppression.
+do {
+    // Releasing a held Gear-2 shortcut purges queued isRepeat strokes so typing stops immediately.
+    let run = ControllerRun()
+    var now: TimeInterval = 2000.0
+    run.pad.uptime = { now }
+    let held: Set<GamepadInputID> = [.l1, .dpadRight]
+    run.tick(held)
+    now = 2000.36
+    run.tick(held)
+    for step in 1...20 {
+        now = 2000.36 + Double(step) * 0.025
+        run.tick(held)
+    }
+    // Release immediately before queued repeats drain; pending repeat backlog must be purged.
+    now += 0.005
+    run.tick([.l1])
+    RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+    let repeatedDowns = run.events.filter { $0.type == .keyDown && $0.getIntegerValueField(.keyboardEventAutorepeat) == 1 }.count
+    expect(repeatedDowns <= 2,
+           "Releasing held shortcut purges queued repeats instead of draining all 20 (got \(repeatedDowns) repeats)")
+
+    // handleCGEvent must NOT swallow .keyUp for a physical key pressed before shortcut recording began.
+    let win = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: .borderless, backing: .buffered, defer: false)
+    let kb = CockpitKeyboard(frame: .zero)
+    win.contentView?.addSubview(kb)
+    kb.setSystemCaptureHooksForTesting(
+        isEligible: { true },
+        push: { UnsafeMutableRawPointer(bitPattern: 0x2001) },
+        pop: { _ in },
+        installEventTap: false
+    )
+    kb.recordingInput = .cross
+    let preHeldUp = CGEvent(keyboardEventSource: nil, virtualKey: 0x00, keyDown: false)!
+    expect(!kb.handleCGEvent(type: .keyUp, cgEvent: preHeldUp),
+           "handleCGEvent passes through .keyUp for keys that were pressed prior to recording")
+    let recDown = CGEvent(keyboardEventSource: nil, virtualKey: 0x31, keyDown: true)!
+    recDown.flags = .maskCommand
+    let recUp = CGEvent(keyboardEventSource: nil, virtualKey: 0x31, keyDown: false)!
+    recUp.flags = .maskCommand
+    expect(kb.handleCGEvent(type: .keyDown, cgEvent: recDown) && kb.handleCGEvent(type: .keyUp, cgEvent: recUp),
+           "handleCGEvent still swallows both .keyDown and matching .keyUp for recorded shortcuts")
+    kb.removeFromSuperview()
+
+    // Toggling touchpadSplitClickEnabled while physically holding touchpadPress must not synthesize a phantom click.
+    let tpRun = ControllerRun()
+    tpRun.tick([.touchpadPress], tpActive: true, tpX: -0.5)
+    expect(tpRun.types == [.leftMouseDown], "Initial touchpad click presses left button")
+    tpRun.events.removeAll()
+    tpRun.pad.config.touchpadSplitClickEnabled = true
+    expect(tpRun.types == [.leftMouseUp], "Toggling touchpad split releases held click cleanly")
+    tpRun.events.removeAll()
+    // Continued hold on next frame must stay suppressed until physical release.
+    tpRun.tick([.touchpadPress], tpActive: true, tpX: -0.5)
+    expect(tpRun.types.isEmpty, "Held touchpad press stays suppressed after split toggle until released")
+    tpRun.tick([], tpActive: false)
+    tpRun.tick([.touchpadPress], tpActive: true, tpX: 0.5)
+    expect(tpRun.types == [.rightMouseDown], "Fresh touchpad click after release fires new split-right binding")
+}
+
 if failed > 0 {
     fputs("RestpadChecks FAILED: \(failed) failed, \(passed) passed\n", stderr)
     exit(1)

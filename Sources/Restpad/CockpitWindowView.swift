@@ -310,11 +310,6 @@ struct CockpitWindowView: View {
         .onAppear {
             coordinator.isRecordingShortcut = (presentation.recordingInput != nil)
             reloadThemes()
-            if !coordinator.isDemoMode {
-                themeWatcher.watch(directoryURL: StageThemeCatalog.resolveThemesDirectoryURL()) {
-                    reloadThemes()
-                }
-            }
             if !coordinator.accessibilityTrusted && presentation.modal == nil && !dismissedInitialAXPrompt {
                 presentation.modal = .accessibility
             }
@@ -598,6 +593,11 @@ struct CockpitWindowView: View {
 
     private func reloadThemes() {
         availableThemes = StageThemeCatalog.loadThemes()
+        if !coordinator.isDemoMode {
+            themeWatcher.watch(directoryURL: StageThemeCatalog.resolveThemesDirectoryURL()) {
+                reloadThemes()
+            }
+        }
     }
 
     private func selectStageTheme(_ theme: ResolvedStageTheme) {
