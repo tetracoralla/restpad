@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a controller input, shortcut recording, Bluetooth, or UI issue in Restpad
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Restpad Version
+      placeholder: "e.g. 0.4.0 (Homebrew / Release ZIP / Source)"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Chip
+      placeholder: "e.g. macOS 15.3 on M3 Pro"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection Mode
+      options:
+        - USB-C
+        - Bluetooth
+        - Both USB-C and Bluetooth
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce & Actual Behavior
+      placeholder: Describe what you pressed/configured and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      placeholder: What you expected Restpad to do.
+    validations:
+      required: false

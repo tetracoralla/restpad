@@ -6,6 +6,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 INSTALL=0
+RELEASE_ZIP=""
 case "$#:${1:-}" in
     0:)
         DIR="$PWD/dist"
@@ -20,15 +21,25 @@ case "$#:${1:-}" in
         EXE="Restpad"
         ID="dev.openadam.restpad"
         ;;
+    2:--release-zip)
+        case "$2" in
+            /*) RELEASE_ZIP="$2" ;;
+            *) RELEASE_ZIP="$PWD/$2" ;;
+        esac
+        DIR="$(dirname "$RELEASE_ZIP")"
+        NAME="Restpad"
+        EXE="Restpad"
+        ID="dev.openadam.restpad"
+        ;;
     *)
-        echo "usage: $0 [--install]" >&2
+        echo "usage: $0 [--install | --release-zip <output.zip>]" >&2
         exit 2
         ;;
 esac
 
 TARGET="$DIR/$NAME.app"
-if [ -L "$TARGET" ] || { [ -e "$TARGET" ] &&
-    [ "$(plutil -extract CFBundleIdentifier raw "$TARGET/Contents/Info.plist" 2>/dev/null || true)" != "$ID" ]; }; then
+if [ -z "$RELEASE_ZIP" ] && { [ -L "$TARGET" ] || { [ -e "$TARGET" ] &&
+    [ "$(plutil -extract CFBundleIdentifier raw "$TARGET/Contents/Info.plist" 2>/dev/null || true)" != "$ID" ]; }; }; then
     echo "Refusing to replace unrelated app or symlink at $TARGET" >&2
     exit 1
 fi
@@ -154,6 +165,13 @@ else
     codesign --force --sign - "$APP"
 fi
 codesign --verify --deep --strict "$APP"
+
+if [ -n "$RELEASE_ZIP" ]; then
+    rm -f "$RELEASE_ZIP"
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$APP" "$RELEASE_ZIP"
+    echo "Built release archive: $RELEASE_ZIP"
+    exit 0
+fi
 
 if [ "$INSTALL" -eq 1 ] && [ "$MIGRATED_SIGNING" -eq 1 ] && [ -d "$LEGACY_SIGN_DIR" ]; then
     rm -rf "$LEGACY_SIGN_DIR"
